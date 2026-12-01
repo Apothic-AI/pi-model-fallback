@@ -1,4 +1,4 @@
-import type { Api, Model } from "@earendil-works/pi-ai";
+import type { Api, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type {
   AgentBeforeSettleEvent,
   AgentBeforeSettleEventResult,
@@ -10,12 +10,62 @@ import type {
 import { handleFallbackCommand } from "../src/commands.ts";
 import { FALLBACK_PROVIDER, loadConfig, parseModelKey } from "../src/config.ts";
 import { isCoolingDown, markCooldown, routerStore } from "../src/cooldown.ts";
-import { isQuotaOrRateLimitError } from "../src/errors.ts";
+import { isFailoverError } from "../src/errors.ts";
+import {
+  describeInheritance,
+  planInheritance,
+} from "../src/inherit.ts";
 import { capabilitiesFromModel, createRouter } from "../src/router.ts";
 import type { FallbackEntry, RouterState } from "../src/types.ts";
 
 const warn = (message: string): void => {
   process.stderr.write(`[pi-model-fallback] ${message}\n`);
+};
+
+/** The physical model each chain's virtual model currently mirrors. */
+const mirroredModels = new Map<string, string>();
+
+/**
+ * Re-register `fallback/<id>` so it advertises the active physical model's properties.
+ *
+ * `active` is the `Model` object Pi resolved — from the registry when routing, from the response
+ * when inheriting after the fact — so the mirrored values are Pi's own metadata, not a second
+ * copy of the catalogue. Nothing is mirrored unless the active model actually changed, because
+ * registration recomposes the provider.
+ */
+const mirrorActiveModel = (
+  pi: ExtensionAPI,
+  entry: FallbackEntry,
+  active: Model<Api>,
+  requestedThinkingLevel: ModelThinkingLevel | undefined
+): void => {
+  if (!entry.inheritActiveModelProperties) {
+    return;
+  }
+  const chainId = `${FALLBACK_PROVIDER}/${entry.id}`;
+  const plan = planInheritance(
+    active,
+    mirroredModels.get(chainId),
+    requestedThinkingLevel
+  );
+  if (plan === undefined) {
+    return;
+  }
+  mirroredModels.set(chainId, plan.modelKey);
+  warn(describeInheritance(chainId, plan));
+  pi.registerVirtualModel(buildDefinition(entry, active));
+  const clamped = plan.clamped?.applied;
+  if (clamped !== undefined) {
+    // Off the routing path: setting the level emits and persists a session event, and doing that
+    // inside route() would re-enter the runtime that is asking us for a route.
+    queueMicrotask(() => {
+      try {
+        pi.setThinkingLevel(clamped);
+      } catch (error) {
+        warn(`could not apply clamped thinking level ${clamped}: ${String(error)}`);
+      }
+    });
+  }
 };
 
 const buildDefinition = (
@@ -33,6 +83,29 @@ const buildDefinition = (
     warn,
   }),
 });
+
+/**
+ * The model a chain should advertise today: the one its router last made active when inheritance
+ * is on, otherwise the chain's primary.
+ */
+const capabilityModelFor = (
+  entry: FallbackEntry,
+  primary: Model<Api> | undefined,
+  ctx: ExtensionContext
+): Model<Api> | undefined => {
+  if (!entry.inheritActiveModelProperties) {
+    return primary;
+  }
+  const state = routerStore.get(`${FALLBACK_PROVIDER}/${entry.id}`);
+  const key = state === undefined ? undefined : entry.chain[state.activeCandidateIndex];
+  const parsed = key === undefined ? undefined : parseModelKey(key);
+  if (parsed === undefined) {
+    return primary;
+  }
+  // oxlint-disable-next-line no-array-method-this-argument
+  // eslint-disable-next-line no-array-method-this-argument
+  return ctx.modelRegistry.find(parsed.provider, parsed.id) ?? primary;
+};
 
 /** Find the first model in the chain that the registry knows about. */
 const primaryModelFor = (
@@ -78,8 +151,7 @@ const syncRegistrations = (
   for (const entry of config.fallbacks) {
     try {
       pi.registerVirtualModel(buildDefinition(entry, modelFor(entry)));
-      nextIds.add(entry.id);
-    } catch (error) {
+      nextIds.add(entry.id);    } catch (error) {
       warn(
         `Failed to register ${FALLBACK_PROVIDER}/${entry.id}: ${String(error)}`
       );
@@ -202,7 +274,7 @@ const handleAgentBeforeSettle = async (
   }
 
   ctx.ui?.notify(
-    `Quota limit reached on ${currentKey ?? "model"}. Falling back to next model in chain...`,
+    `${currentKey ?? "Model"} failed and is cooling down. Falling back to the next model in the chain...`,
     "warning"
   );
 
@@ -224,7 +296,9 @@ const fallbackExtension = (pi: ExtensionAPI): void => {
 
   pi.on("session_start", (_event, ctx) => {
     lastFailedAssistantEntryId = undefined;
-    syncRegistrations(pi, (entry) => primaryModelFor(entry, ctx));
+    syncRegistrations(pi, (entry) =>
+      capabilityModelFor(entry, primaryModelFor(entry, ctx), ctx)
+    );
   });
 
   pi.on("agent_start", () => {
@@ -235,10 +309,48 @@ const fallbackExtension = (pi: ExtensionAPI): void => {
     if (
       event.outcome === "error" &&
       event.message.role === "assistant" &&
-      isQuotaOrRateLimitError(event.message)
+      isFailoverError(event.message)
     ) {
       lastFailedAssistantEntryId = event.messageEntryId;
     }
+  });
+
+  /**
+   * Property inheritance, after the fact.
+   *
+   * The assistant message records the physical model that answered (`provider`/`model`), which is
+   * Pi's own resolution of the active model. Mirroring from it here — rather than predicting it
+   * during routing — is what makes a chain of three models end up presenting the third model's
+   * properties, including after a failover that happened mid-turn.
+   *
+   * A failed response is skipped: the model that just failed is about to stop being the active
+   * one, and mirroring its limits would advertise a budget the next request will not honour.
+   */
+  pi.on("message_end", (event, ctx) => {
+    const { message } = event;
+    if (message.role !== "assistant" || message.stopReason === "error") {
+      return;
+    }
+    const virtual = ctx.model;
+    if (virtual === undefined || virtual.provider !== FALLBACK_PROVIDER) {
+      return;
+    }
+    const entry = loadConfig().fallbacks.find((item) => item.id === virtual.id);
+    if (entry === undefined || !entry.inheritActiveModelProperties) {
+      return;
+    }
+    // Pi resolved this model from its definition to make the request; mirror that result.
+    const active = ctx.modelRegistry.find(message.provider, message.model);
+    if (active === undefined) {
+      warn(
+        `cannot inherit properties from ${message.provider}/${message.model}: not in the registry`
+      );
+      return;
+    }
+    // The session's level, not the message's: Pi has already clamped the per-request level to the
+    // model that answered, so `message.thinkingLevel` would always look expressible and the stale
+    // session value would never be noticed or reported.
+    mirrorActiveModel(pi, entry, active, ctx.thinkingLevel);
   });
 
   pi.on("agent_before_settle", handleAgentBeforeSettle);

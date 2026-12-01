@@ -14,7 +14,7 @@ import {
   routerStore,
 } from "./cooldown.ts";
 import type { RouterStore } from "./cooldown.ts";
-import { isQuotaFailure } from "./errors.ts";
+import { isFailoverFailure } from "./errors.ts";
 import type {
   RouterContext,
   RouterRequest,
@@ -238,7 +238,7 @@ export const createRouter = (
       const thinkingLevel =
         request.failed.thinkingLevel ?? request.thinkingLevel;
 
-      if (isQuotaFailure(request.failed)) {
+      if (isFailoverFailure(request.failed)) {
         state.cooldowns = markCooldown(
           state.cooldowns,
           failedKey,

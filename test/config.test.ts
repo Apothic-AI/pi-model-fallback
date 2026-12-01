@@ -64,6 +64,7 @@ void test("parseConfig returns defaults for missing or invalid input", () => {
     assert.deepEqual(parseConfig(raw), {
       cooldownMs: DEFAULT_COOLDOWN_MS,
       fallbacks: [],
+      inheritActiveModelProperties: false,
     });
   }
 });
@@ -94,6 +95,7 @@ void test("parseConfig reads the documented schema", () => {
       chain: ["opencode-go/claude-sonnet-5-5"],
       cooldownMs: 1000,
       id: "claude-workhorse",
+      inheritActiveModelProperties: false,
       name: "Claude Smart Fallback",
     },
     {
@@ -103,6 +105,7 @@ void test("parseConfig reads the documented schema", () => {
       ],
       cooldownMs: 2000,
       id: "deepseek-flash",
+      inheritActiveModelProperties: false,
       name: "DeepSeek Flash (Auto Fallback)",
     },
   ]);
@@ -172,6 +175,7 @@ void test("loadConfig returns defaults when the file is missing", () => {
     assert.deepEqual(loadConfig(path.join(directory, "missing.json")), {
       cooldownMs: DEFAULT_COOLDOWN_MS,
       fallbacks: [],
+      inheritActiveModelProperties: false,
     });
   } finally {
     rmSync(directory, { force: true, recursive: true });
@@ -183,6 +187,7 @@ void test("loadConfig returns defaults for an empty file", () => {
     assert.deepEqual(loadConfig(filePath), {
       cooldownMs: DEFAULT_COOLDOWN_MS,
       fallbacks: [],
+      inheritActiveModelProperties: false,
     });
   });
 });

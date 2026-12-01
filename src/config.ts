@@ -66,15 +66,31 @@ const parseChain = (value: unknown): string[] => {
   return chain;
 };
 
+/**
+ * Whether failover re-mirrors the active model's properties.
+ *
+ * A missing, non-boolean, or `false` value keeps the option off: this is opt-in, and a typo in
+ * the config must leave the base behaviour rather than switch it on.
+ */
+const toBoolean = (value: unknown, fallback: boolean): boolean =>
+  typeof value === "boolean" ? value : fallback;
+
 /** Parse and validate a raw configuration value. Never throws. */
 export const parseConfig = (raw: unknown): FallbackConfig => {
   const globalCooldown = isRecord(raw)
     ? (toPositiveNumber(raw.cooldownMs) ?? DEFAULT_COOLDOWN_MS)
     : DEFAULT_COOLDOWN_MS;
+  const globalInherit = isRecord(raw)
+    ? toBoolean(raw.inheritActiveModelProperties, false)
+    : false;
   const fallbacks: FallbackEntry[] = [];
 
   if (!isRecord(raw) || !isRecord(raw.fallbacks)) {
-    return { cooldownMs: globalCooldown, fallbacks };
+    return {
+      cooldownMs: globalCooldown,
+      fallbacks,
+      inheritActiveModelProperties: globalInherit,
+    };
   }
 
   for (const [rawId, value] of Object.entries(raw.fallbacks)) {
@@ -92,11 +108,21 @@ export const parseConfig = (raw: unknown): FallbackConfig => {
       chain,
       cooldownMs: toPositiveNumber(value.cooldownMs) ?? globalCooldown,
       id,
+      // Per chain override so one chain can inherit while a second keeps the base
+      // behaviour. Unset falls back to the fleet-wide value.
+      inheritActiveModelProperties: toBoolean(
+        value.inheritActiveModelProperties,
+        globalInherit
+      ),
       name,
     });
   }
 
-  return { cooldownMs: globalCooldown, fallbacks };
+  return {
+    cooldownMs: globalCooldown,
+    fallbacks,
+    inheritActiveModelProperties: globalInherit,
+  };
 };
 
 /** Load the config, returning defaults for a missing, empty, or invalid file. */

@@ -11,10 +11,20 @@ export interface FallbackEntry {
   name: string;
   chain: string[];
   cooldownMs: number;
+  /**
+   * Re-mirror `contextWindow`, `maxTokens` and thinking levels from the model that is actually
+   * active on every switch, instead of mirroring the chain's primary model once.
+   *
+   * Off unless the config asks for it: a chain that does not set it behaves as the base
+   * extension did.
+   */
+  inheritActiveModelProperties: boolean;
 }
 
 export interface FallbackConfig {
   cooldownMs: number;
+  /** Fleet-wide default for {@link FallbackEntry.inheritActiveModelProperties}. */
+  inheritActiveModelProperties: boolean;
   fallbacks: FallbackEntry[];
 }
 
